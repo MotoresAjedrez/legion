@@ -356,7 +356,7 @@ pub fn run() {
         match cmd {
             "uci" => {
                 println!("id name {}", NAME);
-                println!("id author Ejercito (Opus/Sonnet/Haiku)");
+                println!("id author Legion Team");
                 println!("option name Hash type spin default 64 min 1 max 4096");
                 println!("option name Threads type spin default 1 min 1 max {}", MAX_THREADS);
                 println!("option name MultiPV type spin default 1 min 1 max 32");
