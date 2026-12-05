@@ -29,6 +29,7 @@ The engine is in `target/release/` as `legion` or `legion.exe`. Run it with the 
 | `Ponder` | false | true / false |
 | `UCI_ShowWDL` | false | true / false |
 | `NNUE` | true | true / false |
+| `EvalFile` | builtin | `builtin` or path to a `.nnue` file (`512`, `128`, or `64`) |
 | `DrawBias` | 0 | −300–300 |
 | `QsEvasiones` | 4 | 0–256 |
 | `ApuroBias` | 0 | 0–300 |
