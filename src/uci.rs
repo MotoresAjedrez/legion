@@ -227,11 +227,6 @@ impl Engine {
             "uci_showwdl" => {
                 team.main().show_wdl = value.trim().eq_ignore_ascii_case("true");
             }
-            "nnue" => {
-                crate::nnue::set_enabled(value.trim().eq_ignore_ascii_case("true"));
-                self.board.acc = crate::nnue::refresh(&self.board);
-                team.new_game();
-            }
             "evalfile" => {
                 match crate::nnue::load_file(&value) {
                     Ok(h) => {
@@ -373,7 +368,6 @@ pub fn run() {
                 println!("option name MultiPV type spin default 1 min 1 max 32");
                 println!("option name Ponder type check default false");
                 println!("option name UCI_ShowWDL type check default false");
-                println!("option name NNUE type check default {}", crate::nnue::enabled());
                 println!("option name EvalFile type string default builtin");
                 println!("option name DrawBias type spin default 0 min -300 max 300");
                 println!("option name QsEvasiones type spin default 4 min 0 max 256");
