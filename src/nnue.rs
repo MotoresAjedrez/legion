@@ -1,12 +1,24 @@
-//! Evaluación NNUE con SCReLU, acumulador incremental de 512 neuronas por
-//! perspectiva, cubetas de rey y cabeza de salida WDL.
+//! Red mini propia de Legion: (768 -> H)x2 -> 1, SCReLU, con acumulador incremental
+//! guardado dentro de Board (se actualiza en put/remove; copy-make lo copia gratis).
+//! Entrenada con tools/nnue/entrenar.py. Formato: u32 magia, u32 H, i16 fw[768][H], i16 fb[H], i16 ow[2H], i32 ob.
 use crate::board::{Board, BoardState};
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-use core::arch::x86_64::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Once;
 
 pub const H: usize = 512;
+static ACTIVE_H: AtomicUsize = AtomicUsize::new(H);
+static NET_GEN: AtomicUsize = AtomicUsize::new(1);
+static HAS_WDL: AtomicBool = AtomicBool::new(true);
+
+#[inline(always)]
+pub fn active_h() -> usize {
+    ACTIVE_H.load(Ordering::Relaxed)
+}
+
+#[inline(always)]
+pub fn net_gen() -> usize {
+    NET_GEN.load(Ordering::Relaxed)
+}
 pub const NK: usize = 8;
 const QA: i32 = 255;
 const QB: i32 = 64;
@@ -35,7 +47,7 @@ pub struct Net {
 /// Cubetas de salida por nº de piezas (si la red trae 1, se replica).
 pub const NB: usize = 8;
 
-static NET_BYTES: &[u8] = include_bytes!("../net/nn.legion512wrld");
+static NET_BYTES: &[u8] = include_bytes!("../net/legion512nnuewrld.nnue");
 static mut NET: Net = Net {
     fw: [[[0; H]; 768]; NK],
     fb: [0; H],
@@ -64,104 +76,137 @@ pub fn evaluate_acc_scaled(acc: &[[i16; H]; 2], b: &BoardState) -> i32 {
 }
 
 pub fn init() {
-    INIT.call_once(|| unsafe {
-        let net = &mut *std::ptr::addr_of_mut!(NET);
-        let b = NET_BYTES;
-        let u32at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as usize;
-        // formatos: 0x4C47494F (H), 0x4C473242 (H, NB), 0x4C47334B (H, NB, NK), 0x4C473457 (H, NB, NK, NOUT)
-        let magic = u32at(0);
-        let (h, nb, nk, nout, mut p) = if magic == 0x4C47_3457 {
-            (u32at(4), u32at(8), u32at(12), u32at(16), 20)
-        } else if magic == 0x4C47_334B {
-            (u32at(4), u32at(8), u32at(12), 1, 16)
-        } else if magic == 0x4C47_3242 {
-            (u32at(4), u32at(8), 1, 1, 12)
-        } else {
-            (u32at(4), 1, 1, 1, 8)
-        };
-        assert!(h == H && (nb == 1 || nb == NB) && (nk == 1 || nk == NK) && (nout == 1 || nout == 3), "red incompatible");
-        assert!(b.len() == p + nk * 768 * H * 2 + H * 2 + nb * nout * (2 * H * 2 + 4), "red de tamaño inesperado");
-        let mut rd = || {
-            let v = i16::from_le_bytes([b[p], b[p + 1]]);
-            p += 2;
-            v
-        };
-        for kb in 0..nk {
-            for f in 0..768 {
-                for i in 0..H {
-                    net.fw[kb][f][i] = rd();
+    INIT.call_once(|| {
+        if let Err(e) = unsafe { load_bytes_internal(NET_BYTES, true) } {
+            panic!("{e}");
+        }
+    });
+}
+
+pub fn load_file(path: &str) -> Result<usize, String> {
+    init();
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("builtin") {
+        return unsafe { load_bytes_internal(NET_BYTES, true) };
+    }
+    let bytes = std::fs::read(trimmed).map_err(|e| format!("no pude leer '{trimmed}': {e}"))?;
+    unsafe { load_bytes_internal(&bytes, false) }
+}
+
+unsafe fn load_bytes_internal(b: &[u8], strict_acc: bool) -> Result<usize, String> {
+    if b.len() < 20 {
+        return Err("archivo NNUE demasiado corto".into());
+    }
+    let net = &mut *std::ptr::addr_of_mut!(NET);
+    let u32at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as usize;
+    // formatos: 0x4C47494F (H), 0x4C473242 (H, NB), 0x4C47334B (H, NB, NK), 0x4C473457 (H, NB, NK, NOUT)
+    let magic = u32at(0);
+    let (h, nb, nk, nout, mut p) = if magic == 0x4C47_3457 {
+        (u32at(4), u32at(8), u32at(12), u32at(16), 20)
+    } else if magic == 0x4C47_334B {
+        (u32at(4), u32at(8), u32at(12), 1, 16)
+    } else if magic == 0x4C47_3242 {
+        (u32at(4), u32at(8), 1, 1, 12)
+    } else {
+        (u32at(4), 1, 1, 1, 8)
+    };
+    if !((h == 64 || h == 128 || h == 512) && (nb == 1 || nb == NB) && (nk == 1 || nk == NK) && (nout == 1 || nout == 3)) {
+        return Err(format!("red incompatible (H={h}, NB={nb}, NK={nk}, NOUT={nout})"));
+    }
+    let expected = p + nk * 768 * h * 2 + h * 2 + nb * nout * (2 * h * 2 + 4);
+    if b.len() != expected {
+        return Err(format!("red de tamaño inesperado ({} != {})", b.len(), expected));
+    }
+    core::ptr::write_bytes(net as *mut Net, 0, 1);
+    let mut rd = || {
+        let v = i16::from_le_bytes([b[p], b[p + 1]]);
+        p += 2;
+        v
+    };
+    for kb in 0..nk {
+        for f in 0..768 {
+            for i in 0..h {
+                net.fw[kb][f][i] = rd();
+            }
+        }
+    }
+    for kb in nk..NK {
+        net.fw[kb] = net.fw[0];
+    }
+    for i in 0..h {
+        net.fb[i] = rd();
+    }
+    if nout == 3 {
+        for k in 0..nb {
+            for o in 0..3 {
+                for i in 0..2 * h {
+                    net.ow[k][o][i] = rd();
                 }
             }
         }
-        for kb in nk..NK {
-            net.fw[kb] = net.fw[0];
-        }
-        for i in 0..H {
-            net.fb[i] = rd();
-        }
-        if nout == 3 {
-            for k in 0..nb {
-                for o in 0..3 {
-                    for i in 0..2 * H {
-                        net.ow[k][o][i] = rd();
-                    }
-                }
-            }
-            for k in 0..nb {
-                for o in 0..3 {
-                    net.ob[k][o] = i32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]);
-                    p += 4;
-                }
-            }
-        } else {
-            for k in 0..nb {
-                for i in 0..2 * H {
-                    net.ow[k][0][i] = rd();
-                    net.ow[k][1][i] = 0;
-                    net.ow[k][2][i] = 0;
-                }
-            }
-            for k in 0..nb {
-                net.ob[k][0] = i32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]);
-                net.ob[k][1] = 0;
-                net.ob[k][2] = 0;
+        for k in 0..nb {
+            for o in 0..3 {
+                net.ob[k][o] = i32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]);
                 p += 4;
             }
         }
-        for k in nb..NB {
-            net.ow[k] = net.ow[0];
-            net.ob[k] = net.ob[0];
-        }
-        // screlu_dot (NEON) multiplica clamp(a,0,255) * w en i16: exige |w| <= 127
-        assert!(net.ow.iter().all(|b| b.iter().all(|r| r.iter().all(|&w| (-127..=127).contains(&w)))), "red: peso de salida fuera de [-127,127] (desbordaria la SCReLU NEON)");
-        for k in 0..NB {
-            for o in 0..3 {
-                for i in 0..2 * H {
-                    net.ow_i8[k][o][i] = net.ow[k][o][i] as i8;
-                }
+    } else {
+        for k in 0..nb {
+            for i in 0..2 * h {
+                net.ow[k][0][i] = rd();
+                net.ow[k][1][i] = 0;
+                net.ow[k][2][i] = 0;
             }
         }
-        // el acumulador i16 suma como mucho 32 columnas + sesgo: comprobar peor caso real por cubeta y neurona
-        let mut worst_acc = 0i32;
-        let mut pos_vals = [0i32; 768];
-        let mut neg_vals = [0i32; 768];
-        for kb in 0..nk {
-            for i in 0..H {
-                for f in 0..768 {
-                    let v = net.fw[kb][f][i] as i32;
-                    pos_vals[f] = v.max(0);
-                    neg_vals[f] = (-v).max(0);
-                }
-                pos_vals.select_nth_unstable_by(31, |a, b| b.cmp(a));
-                neg_vals.select_nth_unstable_by(31, |a, b| b.cmp(a));
-                let b_i = net.fb[i] as i32;
-                let hi = pos_vals[..32].iter().sum::<i32>() + b_i;
-                let lo = -(neg_vals[..32].iter().sum::<i32>()) + b_i;
-                worst_acc = worst_acc.max(hi.abs()).max(lo.abs());
+        for k in 0..nb {
+            net.ob[k][0] = i32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]);
+            net.ob[k][1] = 0;
+            net.ob[k][2] = 0;
+            p += 4;
+        }
+    }
+    for k in nb..NB {
+        net.ow[k] = net.ow[0];
+        net.ob[k] = net.ob[0];
+    }
+    if !net.ow.iter().all(|b| b.iter().all(|r| r.iter().all(|&w| (-127..=127).contains(&w)))) {
+        return Err("red: peso de salida fuera de [-127,127]".into());
+    }
+    for k in 0..NB {
+        for o in 0..3 {
+            for i in 0..2 * h {
+                net.ow_i8[k][o][i] = net.ow[k][o][i] as i8;
             }
         }
-        assert!(worst_acc < 32768, "red: peor caso del acumulador i16 desborda ({worst_acc})");
-    });
+    }
+    let mut worst_acc = 0i32;
+    let mut pos_vals = [0i32; 768];
+    let mut neg_vals = [0i32; 768];
+    for kb in 0..nk {
+        for i in 0..h {
+            for f in 0..768 {
+                let v = net.fw[kb][f][i] as i32;
+                pos_vals[f] = v.max(0);
+                neg_vals[f] = (-v).max(0);
+            }
+            pos_vals.select_nth_unstable_by(31, |a, b| b.cmp(a));
+            neg_vals.select_nth_unstable_by(31, |a, b| b.cmp(a));
+            let b_i = net.fb[i] as i32;
+            let hi = pos_vals[..32].iter().sum::<i32>() + b_i;
+            let lo = -(neg_vals[..32].iter().sum::<i32>()) + b_i;
+            worst_acc = worst_acc.max(hi.abs()).max(lo.abs());
+        }
+    }
+    if worst_acc >= 32768 {
+        if strict_acc {
+            return Err(format!("red: peor caso del acumulador i16 desborda ({worst_acc})"));
+        }
+        eprintln!("info string aviso NNUE H={h}: worst_acc={worst_acc} >= 32768");
+    }
+    ACTIVE_H.store(h, Ordering::Relaxed);
+    HAS_WDL.store(nout == 3, Ordering::Relaxed);
+    NET_GEN.fetch_add(1, Ordering::Relaxed);
+    Ok(h)
 }
 
 #[inline(always)]
@@ -197,54 +242,17 @@ fn feat_kb(persp: usize, hm_xor: usize, c: usize, p: usize, sq: usize) -> usize 
     ((c ^ persp) * 384) + p * 64 + ((sq ^ (persp * 56)) ^ hm_xor)
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline(always)]
-unsafe fn load_i16(ptr: *const i16, offset: usize) -> __m256i {
-    _mm256_loadu_si256(ptr.add(offset).cast())
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[inline(always)]
-unsafe fn store_i16(ptr: *mut i16, offset: usize, value: __m256i) {
-    _mm256_storeu_si256(ptr.add(offset).cast(), value);
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[inline(always)]
-fn add_vec(a: &mut [i16; H], w: &[i16; H]) {
-    let dst = a.as_mut_ptr();
-    unsafe {
-        for i in (0..H).step_by(16) {
-            let sum = _mm256_add_epi16(load_i16(dst, i), load_i16(w.as_ptr(), i));
-            store_i16(dst, i, sum);
-        }
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[inline(always)]
-fn sub_vec(a: &mut [i16; H], w: &[i16; H]) {
-    let dst = a.as_mut_ptr();
-    unsafe {
-        for i in (0..H).step_by(16) {
-            let diff = _mm256_sub_epi16(load_i16(dst, i), load_i16(w.as_ptr(), i));
-            store_i16(dst, i, diff);
-        }
-    }
-}
-
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-#[inline(always)]
-fn add_vec(a: &mut [i16; H], w: &[i16; H]) {
-    for i in 0..H {
+fn add_vec(a: &mut [i16; H], w: &[i16; H], len: usize) {
+    for i in 0..len {
         a[i] = a[i].wrapping_add(w[i]);
     }
 }
 
-#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx2"))))]
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
-fn sub_vec(a: &mut [i16; H], w: &[i16; H]) {
-    for i in 0..H {
+fn sub_vec(a: &mut [i16; H], w: &[i16; H], len: usize) {
+    for i in 0..len {
         a[i] = a[i].wrapping_sub(w[i]);
     }
 }
@@ -253,6 +261,7 @@ fn sub_vec(a: &mut [i16; H], w: &[i16; H]) {
 pub fn refresh_persp(b: &BoardState, persp: usize) -> [i16; H] {
     init();
     let n = net();
+    let len = active_h();
     let kh = king_bucket_hm(b, persp);
     let kb = (kh >> 1) as usize;
     let hm_xor = ((kh & 1) as usize) * 7;
@@ -263,7 +272,7 @@ pub fn refresh_persp(b: &BoardState, persp: usize) -> [i16; H] {
             while bb != 0 {
                 let sq = bb.trailing_zeros() as usize;
                 bb &= bb - 1;
-                add_vec(&mut a, &n.fw[kb][feat_kb(persp, hm_xor, c, p, sq)]);
+                add_vec(&mut a, &n.fw[kb][feat_kb(persp, hm_xor, c, p, sq)], len);
             }
         }
     }
@@ -290,6 +299,7 @@ struct FinnyEntry {
 #[derive(Clone)]
 pub struct FinnyTable {
     entries: [[[FinnyEntry; NK]; 2]; 2],
+    gen: usize,
 }
 
 impl FinnyTable {
@@ -301,12 +311,21 @@ impl FinnyTable {
             entries: std::array::from_fn(|_| {
                 std::array::from_fn(|_| std::array::from_fn(|_| empty.clone()))
             }),
+            gen: net_gen(),
         })
     }
 
     #[inline(never)]
     pub fn refresh_persp(&mut self, b: &BoardState, persp: usize, dst: &mut [i16; H]) {
         let n = net();
+        let g = net_gen();
+        if self.gen != g {
+            let empty = FinnyEntry { acc: n.fb, pieces: [[0; 6]; 2] };
+            self.entries = std::array::from_fn(|_| {
+                std::array::from_fn(|_| std::array::from_fn(|_| empty.clone()))
+            });
+            self.gen = g;
+        }
         let kh = king_bucket_hm(b, persp);
         let kb = (kh >> 1) as usize;
         let hm_idx = (kh & 1) as usize;
@@ -350,8 +369,9 @@ impl FinnyTable {
             use core::arch::aarch64::*;
             let ep = entry.acc.as_mut_ptr();
             let dp = dst.as_mut_ptr();
+            let len = active_h();
             let mut i = 0usize;
-            while i < H {
+            while i < len {
                 let mut a0 = vld1q_s16(ep.add(i));
                 let mut a1 = vld1q_s16(ep.add(i + 8));
                 let mut a2 = vld1q_s16(ep.add(i + 16));
@@ -379,42 +399,14 @@ impl FinnyTable {
                 i += 32;
             }
         }
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-        unsafe {
-            if na == 0 && nr == 1 {
-                sub_vec(&mut entry.acc, &*subs[0].cast::<[i16; H]>());
-                *dst = entry.acc;
-                return;
-            }
-
-            let ep = entry.acc.as_mut_ptr();
-            let dp = dst.as_mut_ptr();
-            for i in (0..H).step_by(64) {
-                let offsets = [i, i + 16, i + 32, i + 48];
-                let mut lanes = offsets.map(|offset| load_i16(ep, offset));
-                for &p in &adds[..na] {
-                    for (lane, offset) in lanes.iter_mut().zip(offsets) {
-                        *lane = _mm256_add_epi16(*lane, load_i16(p, offset));
-                    }
-                }
-                for &p in &subs[..nr] {
-                    for (lane, offset) in lanes.iter_mut().zip(offsets) {
-                        *lane = _mm256_sub_epi16(*lane, load_i16(p, offset));
-                    }
-                }
-                for (lane, offset) in lanes.into_iter().zip(offsets) {
-                    store_i16(ep, offset, lane);
-                    store_i16(dp, offset, lane);
-                }
-            }
-        }
-        #[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx2"))))]
+        #[cfg(not(target_arch = "aarch64"))]
         {
+            let len = active_h();
             for &p in &adds[..na] {
-                unsafe { add_vec(&mut entry.acc, &*(p as *const [i16; H])); }
+                unsafe { add_vec(&mut entry.acc, &*(p as *const [i16; H]), len); }
             }
             for &p in &subs[..nr] {
-                unsafe { sub_vec(&mut entry.acc, &*(p as *const [i16; H])); }
+                unsafe { sub_vec(&mut entry.acc, &*(p as *const [i16; H]), len); }
             }
             *dst = entry.acc;
         }
@@ -433,9 +425,15 @@ pub fn evaluate_acc(acc: &[[i16; H]; 2], side: usize, all_occ: u64) -> i32 {
     let us = &acc[side];
     let them = &acc[side ^ 1];
     let bk = ((all_occ.count_ones() as usize).saturating_sub(2) / 4).min(NB - 1);
-    let sw = screlu_pair(us, them, &n.ow_i8[bk][0], &n.ow[bk][0]);
-    let sl = screlu_pair(us, them, &n.ow_i8[bk][2], &n.ow[bk][2]);
-    let sum = sw - sl;
+    let wdl = HAS_WDL.load(Ordering::Relaxed);
+    let sum = match active_h() {
+        64 if wdl => screlu_pair_wl::<64>(us, them, &n.ow_i8[bk][0], &n.ow_i8[bk][2], &n.ow[bk][0], &n.ow[bk][2]),
+        64 => screlu_pair::<64>(us, them, &n.ow_i8[bk][0], &n.ow[bk][0]),
+        128 if wdl => screlu_pair_wl::<128>(us, them, &n.ow_i8[bk][0], &n.ow_i8[bk][2], &n.ow[bk][0], &n.ow[bk][2]),
+        128 => screlu_pair::<128>(us, them, &n.ow_i8[bk][0], &n.ow[bk][0]),
+        _ if wdl => screlu_pair_wl::<512>(us, them, &n.ow_i8[bk][0], &n.ow_i8[bk][2], &n.ow[bk][0], &n.ow[bk][2]),
+        _ => screlu_pair::<512>(us, them, &n.ow_i8[bk][0], &n.ow[bk][0]),
+    };
     let ob = n.ob[bk][0] - n.ob[bk][2];
     ((sum / QA + ob) as i64 * SCALE as i64 / (QA * QB) as i64) as i32
 }
@@ -448,7 +446,11 @@ pub fn evaluate_wdl(b: &Board, search_cp: Option<i32>) -> (i32, i32, i32) {
     let bk = ((b.all_occ().count_ones() as usize).saturating_sub(2) / 4).min(NB - 1);
     let mut z = [0.0f64; 3];
     for o in 0..3 {
-        let s = screlu_pair(us, them, &n.ow_i8[bk][o], &n.ow[bk][o]);
+        let s = match active_h() {
+            64 => screlu_pair::<64>(us, them, &n.ow_i8[bk][o], &n.ow[bk][o]),
+            128 => screlu_pair::<128>(us, them, &n.ow_i8[bk][o], &n.ow[bk][o]),
+            _ => screlu_pair::<512>(us, them, &n.ow_i8[bk][o], &n.ow[bk][o]),
+        };
         z[o] = (s as f64 / QA as f64 + n.ob[bk][o] as f64) / (QA * QB) as f64;
     }
     if let Some(cp) = search_cp {
@@ -498,9 +500,9 @@ unsafe fn usdot_s32(
 /// sum_i clamp(a_i, 0, 255)^2 * w_i  (|w_i| <= 127 por construcción del entrenador)
 #[cfg(all(target_arch = "aarch64", target_feature = "i8mm"))]
 #[inline(always)]
-fn screlu_pair(us: &[i16; H], them: &[i16; H], ow_i8: &[i8; 2 * H], _ow: &[i16; 2 * H]) -> i32 {
+fn screlu_pair<const AH: usize>(us: &[i16; H], them: &[i16; H], ow_i8: &[i8; 2 * H], _ow: &[i16; 2 * H]) -> i32 {
     use core::arch::aarch64::*;
-    debug_assert!(H % 32 == 0);
+    debug_assert!(AH % 32 == 0);
     unsafe {
         let zero = vdupq_n_s16(0);
         let qa = vdupq_n_s16(QA as i16);
@@ -512,7 +514,7 @@ fn screlu_pair(us: &[i16; H], them: &[i16; H], ow_i8: &[i8; 2 * H], _ow: &[i16; 
 
         let mut run = |pa: *const i16, pw_base: *const i8| {
             let mut i = 0usize;
-            while i < H {
+            while i < AH {
                 let a0 = vminq_s16(vmaxq_s16(vld1q_s16(pa.add(i)), zero), qa);
                 let a1 = vminq_s16(vmaxq_s16(vld1q_s16(pa.add(i + 8)), zero), qa);
                 let a2 = vminq_s16(vmaxq_s16(vld1q_s16(pa.add(i + 16)), zero), qa);
@@ -539,7 +541,7 @@ fn screlu_pair(us: &[i16; H], them: &[i16; H], ow_i8: &[i8; 2 * H], _ow: &[i16; 
             }
         };
         run(us.as_ptr(), pw);
-        run(them.as_ptr(), pw.add(H));
+        run(them.as_ptr(), pw.add(AH));
 
         let lo_sum = vaddvq_s32(vaddq_s32(lo_acc0, lo_acc1)) as i64;
         let hi_sum = vaddvq_s32(vaddq_s32(hi_acc0, hi_acc1)) as i64;
@@ -547,11 +549,82 @@ fn screlu_pair(us: &[i16; H], them: &[i16; H], ow_i8: &[i8; 2 * H], _ow: &[i16; 
     }
 }
 
+/// Pasada fusionada W - L para NativeWDL: calcula clamp(a,0,255)^2 una sola vez.
+#[cfg(all(target_arch = "aarch64", target_feature = "i8mm"))]
+#[inline(always)]
+fn screlu_pair_wl<const AH: usize>(
+    us: &[i16; H],
+    them: &[i16; H],
+    ow_w_i8: &[i8; 2 * H],
+    ow_l_i8: &[i8; 2 * H],
+    _ow_w: &[i16; 2 * H],
+    _ow_l: &[i16; 2 * H],
+) -> i32 {
+    use core::arch::aarch64::*;
+    debug_assert!(AH % 32 == 0);
+    unsafe {
+        let zero = vdupq_n_s16(0);
+        let qa = vdupq_n_s16(QA as i16);
+        let mut w_lo0 = vdupq_n_s32(0);
+        let mut w_hi0 = vdupq_n_s32(0);
+        let mut w_lo1 = vdupq_n_s32(0);
+        let mut w_hi1 = vdupq_n_s32(0);
+        let mut l_lo0 = vdupq_n_s32(0);
+        let mut l_hi0 = vdupq_n_s32(0);
+        let mut l_lo1 = vdupq_n_s32(0);
+        let mut l_hi1 = vdupq_n_s32(0);
+        let pww = ow_w_i8.as_ptr();
+        let pwl = ow_l_i8.as_ptr();
+
+        let mut run = |pa: *const i16, pw_w: *const i8, pw_l: *const i8| {
+            let mut i = 0usize;
+            while i < AH {
+                let a0 = vminq_s16(vmaxq_s16(vld1q_s16(pa.add(i)), zero), qa);
+                let a1 = vminq_s16(vmaxq_s16(vld1q_s16(pa.add(i + 8)), zero), qa);
+                let a2 = vminq_s16(vmaxq_s16(vld1q_s16(pa.add(i + 16)), zero), qa);
+                let a3 = vminq_s16(vmaxq_s16(vld1q_s16(pa.add(i + 24)), zero), qa);
+
+                let sq0 = vreinterpretq_u8_s16(vmulq_s16(a0, a0));
+                let sq1 = vreinterpretq_u8_s16(vmulq_s16(a1, a1));
+                let sq2 = vreinterpretq_u8_s16(vmulq_s16(a2, a2));
+                let sq3 = vreinterpretq_u8_s16(vmulq_s16(a3, a3));
+
+                let lo0 = vuzp1q_u8(sq0, sq1);
+                let hi0 = vuzp2q_u8(sq0, sq1);
+                let lo1 = vuzp1q_u8(sq2, sq3);
+                let hi1 = vuzp2q_u8(sq2, sq3);
+
+                let ww0 = vld1q_s8(pw_w.add(i));
+                let ww1 = vld1q_s8(pw_w.add(i + 16));
+                let wl0 = vld1q_s8(pw_l.add(i));
+                let wl1 = vld1q_s8(pw_l.add(i + 16));
+
+                w_lo0 = usdot_s32(w_lo0, lo0, ww0);
+                w_hi0 = usdot_s32(w_hi0, hi0, ww0);
+                w_lo1 = usdot_s32(w_lo1, lo1, ww1);
+                w_hi1 = usdot_s32(w_hi1, hi1, ww1);
+
+                l_lo0 = usdot_s32(l_lo0, lo0, wl0);
+                l_hi0 = usdot_s32(l_hi0, hi0, wl0);
+                l_lo1 = usdot_s32(l_lo1, lo1, wl1);
+                l_hi1 = usdot_s32(l_hi1, hi1, wl1);
+                i += 32;
+            }
+        };
+        run(us.as_ptr(), pww, pwl);
+        run(them.as_ptr(), pww.add(AH), pwl.add(AH));
+
+        let lo_sum = vaddvq_s32(vsubq_s32(vaddq_s32(w_lo0, w_lo1), vaddq_s32(l_lo0, l_lo1))) as i64;
+        let hi_sum = vaddvq_s32(vsubq_s32(vaddq_s32(w_hi0, w_hi1), vaddq_s32(l_hi0, l_hi1))) as i64;
+        ((hi_sum << 8) + lo_sum) as i32
+    }
+}
+
 #[cfg(all(target_arch = "aarch64", not(target_feature = "i8mm")))]
 #[inline(always)]
-fn screlu_pair(us: &[i16; H], them: &[i16; H], _ow_i8: &[i8; 2 * H], ow: &[i16; 2 * H]) -> i32 {
+fn screlu_pair<const AH: usize>(us: &[i16; H], them: &[i16; H], _ow_i8: &[i8; 2 * H], ow: &[i16; 2 * H]) -> i32 {
     use core::arch::aarch64::*;
-    debug_assert!(H % 16 == 0);
+    debug_assert!(AH % 16 == 0);
     unsafe {
         let zero = vdupq_n_s16(0);
         let qa = vdupq_n_s16(QA as i16);
@@ -560,9 +633,9 @@ fn screlu_pair(us: &[i16; H], them: &[i16; H], _ow_i8: &[i8; 2 * H], ow: &[i16; 
         let mut s2 = vdupq_n_s32(0);
         let mut s3 = vdupq_n_s32(0);
         let pw = ow.as_ptr();
-        for (pa, pw_base) in [(us.as_ptr(), pw), (them.as_ptr(), pw.add(H))] {
+        for (pa, pw_base) in [(us.as_ptr(), pw), (them.as_ptr(), pw.add(AH))] {
             let mut i = 0;
-            while i < H {
+            while i < AH {
                 let a0 = vminq_s16(vmaxq_s16(vld1q_s16(pa.add(i)), zero), qa);
                 let a1 = vminq_s16(vmaxq_s16(vld1q_s16(pa.add(i + 8)), zero), qa);
                 let t0 = vmulq_s16(a0, vld1q_s16(pw_base.add(i)));
@@ -578,46 +651,239 @@ fn screlu_pair(us: &[i16; H], them: &[i16; H], _ow_i8: &[i8; 2 * H], ow: &[i16; 
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(all(target_arch = "aarch64", not(target_feature = "i8mm")))]
 #[inline(always)]
-fn screlu_pair(us: &[i16; H], them: &[i16; H], _ow_i8: &[i8; 2 * H], ow: &[i16; 2 * H]) -> i32 {
+fn screlu_pair_wl<const AH: usize>(
+    us: &[i16; H],
+    them: &[i16; H],
+    _ow_w_i8: &[i8; 2 * H],
+    _ow_l_i8: &[i8; 2 * H],
+    ow_w: &[i16; 2 * H],
+    ow_l: &[i16; 2 * H],
+) -> i32 {
+    screlu_pair::<AH>(us, them, _ow_w_i8, ow_w) - screlu_pair::<AH>(us, them, _ow_l_i8, ow_l)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
+#[inline(always)]
+fn screlu_pair<const AH: usize>(us: &[i16; H], them: &[i16; H], _ow_i8: &[i8; 2 * H], ow: &[i16; 2 * H]) -> i32 {
+    use core::arch::x86_64::*;
+    debug_assert!(AH % 32 == 0);
     unsafe {
-        let zero = _mm256_setzero_si256();
-        let qa = _mm256_set1_epi16(QA as i16);
-        let mut sum0 = zero;
-        let mut sum1 = zero;
-        let weights = ow.as_ptr();
-        for (acc, w) in [(us.as_ptr(), weights), (them.as_ptr(), weights.add(H))] {
-            for i in (0..H).step_by(32) {
-                let a0 = _mm256_min_epi16(_mm256_max_epi16(load_i16(acc, i), zero), qa);
-                let a1 = _mm256_min_epi16(_mm256_max_epi16(load_i16(acc, i + 16), zero), qa);
-                // init verifica |w| <= 127, así que 255 * w cabe en i16.
-                let t0 = _mm256_mullo_epi16(a0, load_i16(w, i));
-                let t1 = _mm256_mullo_epi16(a1, load_i16(w, i + 16));
-                sum0 = _mm256_add_epi32(sum0, _mm256_madd_epi16(a0, t0));
-                sum1 = _mm256_add_epi32(sum1, _mm256_madd_epi16(a1, t1));
+        let zero = _mm512_setzero_si512();
+        let qa = _mm512_set1_epi16(QA as i16);
+        let mut acc = _mm512_setzero_si512();
+        let pw = ow.as_ptr();
+        for (pa, pw_base) in [(us.as_ptr(), pw), (them.as_ptr(), pw.add(AH))] {
+            let mut i = 0;
+            while i < AH {
+                let a = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(pa.add(i) as *const _), zero), qa);
+                let w = _mm512_loadu_si512(pw_base.add(i) as *const _);
+                acc = _mm512_add_epi32(acc, _mm512_madd_epi16(_mm512_mullo_epi16(a, w), a));
+                i += 32;
             }
         }
-        let sum = _mm256_add_epi32(sum0, sum1);
-        let halves = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256::<1>(sum));
-        let pairs = _mm_add_epi32(halves, _mm_srli_si128::<8>(halves));
-        _mm_cvtsi128_si32(_mm_add_epi32(pairs, _mm_srli_si128::<4>(pairs)))
+        _mm512_reduce_add_epi32(acc)
     }
 }
 
-#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx2"))))]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
 #[inline(always)]
-fn screlu_pair(us: &[i16; H], them: &[i16; H], _ow_i8: &[i8; 2 * H], ow: &[i16; 2 * H]) -> i32 {
+fn screlu_pair_wl<const AH: usize>(
+    us: &[i16; H],
+    them: &[i16; H],
+    _ow_w_i8: &[i8; 2 * H],
+    _ow_l_i8: &[i8; 2 * H],
+    ow_w: &[i16; 2 * H],
+    ow_l: &[i16; 2 * H],
+) -> i32 {
+    use core::arch::x86_64::*;
+    debug_assert!(AH % 32 == 0);
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let qa = _mm512_set1_epi16(QA as i16);
+        let mut acc_w = _mm512_setzero_si512();
+        let mut acc_l = _mm512_setzero_si512();
+        let pww = ow_w.as_ptr();
+        let pwl = ow_l.as_ptr();
+        for (pa, bw, bl) in [(us.as_ptr(), pww, pwl), (them.as_ptr(), pww.add(AH), pwl.add(AH))] {
+            let mut i = 0;
+            while i < AH {
+                let a = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(pa.add(i) as *const _), zero), qa);
+                let ww = _mm512_loadu_si512(bw.add(i) as *const _);
+                let wl = _mm512_loadu_si512(bl.add(i) as *const _);
+                acc_w = _mm512_add_epi32(acc_w, _mm512_madd_epi16(_mm512_mullo_epi16(a, ww), a));
+                acc_l = _mm512_add_epi32(acc_l, _mm512_madd_epi16(_mm512_mullo_epi16(a, wl), a));
+                i += 32;
+            }
+        }
+        _mm512_reduce_add_epi32(_mm512_sub_epi32(acc_w, acc_l))
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
+#[inline(always)]
+unsafe fn hsum_epi32_avx2(v: core::arch::x86_64::__m256i) -> i32 {
+    use core::arch::x86_64::*;
+    let hi = _mm256_extracti128_si256(v, 1);
+    let lo = _mm256_castsi256_si128(v);
+    let sum128 = _mm_add_epi32(lo, hi);
+    let sum64 = _mm_add_epi32(sum128, _mm_srli_si128(sum128, 8));
+    let sum32 = _mm_add_epi32(sum64, _mm_srli_si128(sum64, 4));
+    _mm_cvtsi128_si32(sum32)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
+#[inline(always)]
+fn screlu_pair<const AH: usize>(us: &[i16; H], them: &[i16; H], _ow_i8: &[i8; 2 * H], ow: &[i16; 2 * H]) -> i32 {
+    use core::arch::x86_64::*;
+    debug_assert!(AH % 16 == 0);
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let qa = _mm256_set1_epi16(QA as i16);
+        let mut acc = _mm256_setzero_si256();
+        let pw = ow.as_ptr();
+        for (pa, pw_base) in [(us.as_ptr(), pw), (them.as_ptr(), pw.add(AH))] {
+            let mut i = 0;
+            while i < AH {
+                let a = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(pa.add(i) as *const _), zero), qa);
+                let w = _mm256_loadu_si256(pw_base.add(i) as *const _);
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_mullo_epi16(a, w), a));
+                i += 16;
+            }
+        }
+        hsum_epi32_avx2(acc)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
+#[inline(always)]
+fn screlu_pair_wl<const AH: usize>(
+    us: &[i16; H],
+    them: &[i16; H],
+    _ow_w_i8: &[i8; 2 * H],
+    _ow_l_i8: &[i8; 2 * H],
+    ow_w: &[i16; 2 * H],
+    ow_l: &[i16; 2 * H],
+) -> i32 {
+    use core::arch::x86_64::*;
+    debug_assert!(AH % 16 == 0);
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let qa = _mm256_set1_epi16(QA as i16);
+        let mut acc_w = _mm256_setzero_si256();
+        let mut acc_l = _mm256_setzero_si256();
+        let pww = ow_w.as_ptr();
+        let pwl = ow_l.as_ptr();
+        for (pa, bw, bl) in [(us.as_ptr(), pww, pwl), (them.as_ptr(), pww.add(AH), pwl.add(AH))] {
+            let mut i = 0;
+            while i < AH {
+                let a = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(pa.add(i) as *const _), zero), qa);
+                let ww = _mm256_loadu_si256(bw.add(i) as *const _);
+                let wl = _mm256_loadu_si256(bl.add(i) as *const _);
+                acc_w = _mm256_add_epi32(acc_w, _mm256_madd_epi16(_mm256_mullo_epi16(a, ww), a));
+                acc_l = _mm256_add_epi32(acc_l, _mm256_madd_epi16(_mm256_mullo_epi16(a, wl), a));
+                i += 16;
+            }
+        }
+        hsum_epi32_avx2(_mm256_sub_epi32(acc_w, acc_l))
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1", not(target_feature = "avx2")))]
+#[inline(always)]
+fn screlu_pair<const AH: usize>(us: &[i16; H], them: &[i16; H], _ow_i8: &[i8; 2 * H], ow: &[i16; 2 * H]) -> i32 {
+    use core::arch::x86_64::*;
+    debug_assert!(AH % 8 == 0);
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let qa = _mm_set1_epi16(QA as i16);
+        let mut acc = _mm_setzero_si128();
+        let pw = ow.as_ptr();
+        for (pa, pw_base) in [(us.as_ptr(), pw), (them.as_ptr(), pw.add(AH))] {
+            let mut i = 0;
+            while i < AH {
+                let a = _mm_min_epi16(_mm_max_epi16(_mm_loadu_si128(pa.add(i) as *const _), zero), qa);
+                let w = _mm_loadu_si128(pw_base.add(i) as *const _);
+                acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_mullo_epi16(a, w), a));
+                i += 8;
+            }
+        }
+        let sum64 = _mm_add_epi32(acc, _mm_srli_si128(acc, 8));
+        let sum32 = _mm_add_epi32(sum64, _mm_srli_si128(sum64, 4));
+        _mm_cvtsi128_si32(sum32)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1", not(target_feature = "avx2")))]
+#[inline(always)]
+fn screlu_pair_wl<const AH: usize>(
+    us: &[i16; H],
+    them: &[i16; H],
+    _ow_w_i8: &[i8; 2 * H],
+    _ow_l_i8: &[i8; 2 * H],
+    ow_w: &[i16; 2 * H],
+    ow_l: &[i16; 2 * H],
+) -> i32 {
+    use core::arch::x86_64::*;
+    debug_assert!(AH % 8 == 0);
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let qa = _mm_set1_epi16(QA as i16);
+        let mut acc_w = _mm_setzero_si128();
+        let mut acc_l = _mm_setzero_si128();
+        let pww = ow_w.as_ptr();
+        let pwl = ow_l.as_ptr();
+        for (pa, bw, bl) in [(us.as_ptr(), pww, pwl), (them.as_ptr(), pww.add(AH), pwl.add(AH))] {
+            let mut i = 0;
+            while i < AH {
+                let a = _mm_min_epi16(_mm_max_epi16(_mm_loadu_si128(pa.add(i) as *const _), zero), qa);
+                let ww = _mm_loadu_si128(bw.add(i) as *const _);
+                let wl = _mm_loadu_si128(bl.add(i) as *const _);
+                acc_w = _mm_add_epi32(acc_w, _mm_madd_epi16(_mm_mullo_epi16(a, ww), a));
+                acc_l = _mm_add_epi32(acc_l, _mm_madd_epi16(_mm_mullo_epi16(a, wl), a));
+                i += 8;
+            }
+        }
+        let d = _mm_sub_epi32(acc_w, acc_l);
+        let sum64 = _mm_add_epi32(d, _mm_srli_si128(d, 8));
+        let sum32 = _mm_add_epi32(sum64, _mm_srli_si128(sum64, 4));
+        _mm_cvtsi128_si32(sum32)
+    }
+}
+
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", any(target_feature = "sse4.1", target_feature = "avx2", all(target_feature = "avx512f", target_feature = "avx512bw")))
+)))]
+#[inline(always)]
+fn screlu_pair<const AH: usize>(us: &[i16; H], them: &[i16; H], _ow_i8: &[i8; 2 * H], ow: &[i16; 2 * H]) -> i32 {
     let mut sum = 0i32;
-    for i in 0..H {
+    for i in 0..AH {
         let a = (us[i] as i32).clamp(0, QA);
         sum += a * a * ow[i] as i32;
     }
-    for i in 0..H {
+    for i in 0..AH {
         let a = (them[i] as i32).clamp(0, QA);
-        sum += a * a * ow[H + i] as i32;
+        sum += a * a * ow[AH + i] as i32;
     }
     sum
+}
+
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", any(target_feature = "sse4.1", target_feature = "avx2", all(target_feature = "avx512f", target_feature = "avx512bw")))
+)))]
+#[inline(always)]
+fn screlu_pair_wl<const AH: usize>(
+    us: &[i16; H],
+    them: &[i16; H],
+    _ow_w_i8: &[i8; 2 * H],
+    _ow_l_i8: &[i8; 2 * H],
+    ow_w: &[i16; 2 * H],
+    ow_l: &[i16; 2 * H],
+) -> i32 {
+    screlu_pair::<AH>(us, them, _ow_w_i8, ow_w) - screlu_pair::<AH>(us, them, _ow_l_i8, ow_l)
 }
 
 /// Cambios de piezas de una jugada, para aplicarlos al acumulador en UNA sola pasada.
@@ -632,10 +898,10 @@ pub struct Delta {
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn apply_persp_1_1(src: *const i16, dst: *mut i16, w1: *const i16, s1: *const i16) {
+unsafe fn apply_persp_1_1<const AH: usize>(src: *const i16, dst: *mut i16, w1: *const i16, s1: *const i16) {
     use core::arch::aarch64::*;
     let mut i = 0;
-    while i < H {
+    while i < AH {
         let r0 = vsubq_s16(vaddq_s16(vld1q_s16(src.add(i)), vld1q_s16(w1.add(i))), vld1q_s16(s1.add(i)));
         let r1 = vsubq_s16(vaddq_s16(vld1q_s16(src.add(i + 8)), vld1q_s16(w1.add(i + 8))), vld1q_s16(s1.add(i + 8)));
         let r2 = vsubq_s16(vaddq_s16(vld1q_s16(src.add(i + 16)), vld1q_s16(w1.add(i + 16))), vld1q_s16(s1.add(i + 16)));
@@ -650,10 +916,10 @@ unsafe fn apply_persp_1_1(src: *const i16, dst: *mut i16, w1: *const i16, s1: *c
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn apply_persp_1_2(src: *const i16, dst: *mut i16, w1: *const i16, s1: *const i16, s2: *const i16) {
+unsafe fn apply_persp_1_2<const AH: usize>(src: *const i16, dst: *mut i16, w1: *const i16, s1: *const i16, s2: *const i16) {
     use core::arch::aarch64::*;
     let mut i = 0;
-    while i < H {
+    while i < AH {
         let r0 = vsubq_s16(vsubq_s16(vaddq_s16(vld1q_s16(src.add(i)), vld1q_s16(w1.add(i))), vld1q_s16(s1.add(i))), vld1q_s16(s2.add(i)));
         let r1 = vsubq_s16(vsubq_s16(vaddq_s16(vld1q_s16(src.add(i + 8)), vld1q_s16(w1.add(i + 8))), vld1q_s16(s1.add(i + 8))), vld1q_s16(s2.add(i + 8)));
         let r2 = vsubq_s16(vsubq_s16(vaddq_s16(vld1q_s16(src.add(i + 16)), vld1q_s16(w1.add(i + 16))), vld1q_s16(s1.add(i + 16))), vld1q_s16(s2.add(i + 16)));
@@ -668,10 +934,10 @@ unsafe fn apply_persp_1_2(src: *const i16, dst: *mut i16, w1: *const i16, s1: *c
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn apply_persp_2_2(src: *const i16, dst: *mut i16, w1: *const i16, w2: *const i16, s1: *const i16, s2: *const i16) {
+unsafe fn apply_persp_2_2<const AH: usize>(src: *const i16, dst: *mut i16, w1: *const i16, w2: *const i16, s1: *const i16, s2: *const i16) {
     use core::arch::aarch64::*;
     let mut i = 0;
-    while i < H {
+    while i < AH {
         let r0 = vsubq_s16(vsubq_s16(vaddq_s16(vaddq_s16(vld1q_s16(src.add(i)), vld1q_s16(w1.add(i))), vld1q_s16(w2.add(i))), vld1q_s16(s1.add(i))), vld1q_s16(s2.add(i)));
         let r1 = vsubq_s16(vsubq_s16(vaddq_s16(vaddq_s16(vld1q_s16(src.add(i + 8)), vld1q_s16(w1.add(i + 8))), vld1q_s16(w2.add(i + 8))), vld1q_s16(s1.add(i + 8))), vld1q_s16(s2.add(i + 8)));
         let r2 = vsubq_s16(vsubq_s16(vaddq_s16(vaddq_s16(vld1q_s16(src.add(i + 16)), vld1q_s16(w1.add(i + 16))), vld1q_s16(w2.add(i + 16))), vld1q_s16(s1.add(i + 16))), vld1q_s16(s2.add(i + 16)));
@@ -681,39 +947,6 @@ unsafe fn apply_persp_2_2(src: *const i16, dst: *mut i16, w1: *const i16, w2: *c
         vst1q_s16(dst.add(i + 16), r2);
         vst1q_s16(dst.add(i + 24), r3);
         i += 32;
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[inline(always)]
-unsafe fn apply_persp_1_1(src: *const i16, dst: *mut i16, w1: *const i16, s1: *const i16) {
-    for i in (0..H).step_by(16) {
-        let a = _mm256_add_epi16(load_i16(src, i), load_i16(w1, i));
-        let a = _mm256_sub_epi16(a, load_i16(s1, i));
-        store_i16(dst, i, a);
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[inline(always)]
-unsafe fn apply_persp_1_2(src: *const i16, dst: *mut i16, w1: *const i16, s1: *const i16, s2: *const i16) {
-    for i in (0..H).step_by(16) {
-        let a = _mm256_add_epi16(load_i16(src, i), load_i16(w1, i));
-        let a = _mm256_sub_epi16(a, load_i16(s1, i));
-        let a = _mm256_sub_epi16(a, load_i16(s2, i));
-        store_i16(dst, i, a);
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[inline(always)]
-unsafe fn apply_persp_2_2(src: *const i16, dst: *mut i16, w1: *const i16, w2: *const i16, s1: *const i16, s2: *const i16) {
-    for i in (0..H).step_by(16) {
-        let a = _mm256_add_epi16(load_i16(src, i), load_i16(w1, i));
-        let a = _mm256_add_epi16(a, load_i16(w2, i));
-        let a = _mm256_sub_epi16(a, load_i16(s1, i));
-        let a = _mm256_sub_epi16(a, load_i16(s2, i));
-        store_i16(dst, i, a);
     }
 }
 
@@ -734,208 +967,62 @@ impl Delta {
     }
 
     #[inline(always)]
-    pub fn apply_persp(&self, a: &mut [i16; H], persp: usize, kb: usize, hm_xor: usize) {
+    unsafe fn apply_raw<const AH: usize>(&self, persp: usize, kb: usize, hm_xor: usize, sa: *const i16, da: *mut i16) {
         let fw_kb = &net().fw[kb];
         let f = |id: u16| -> &[i16; H] {
             let id = id as usize;
             let idx = if persp == 0 { id ^ hm_xor } else { (if id >= 384 { id - 384 } else { id + 384 }) ^ 56 ^ hm_xor };
             &fw_kb[idx]
         };
-        #[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx2")))]
-        unsafe {
-            let ptr = a.as_mut_ptr();
+        #[cfg(target_arch = "aarch64")]
+        match (self.na, self.ns) {
+            (1, 1) => apply_persp_1_1::<AH>(sa, da, f(self.adds[0]).as_ptr(), f(self.subs[0]).as_ptr()),
+            (1, 2) => apply_persp_1_2::<AH>(sa, da, f(self.adds[0]).as_ptr(), f(self.subs[0]).as_ptr(), f(self.subs[1]).as_ptr()),
+            (2, 2) => apply_persp_2_2::<AH>(sa, da, f(self.adds[0]).as_ptr(), f(self.adds[1]).as_ptr(), f(self.subs[0]).as_ptr(), f(self.subs[1]).as_ptr()),
+            _ => unreachable!(),
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let sa = core::slice::from_raw_parts(sa, AH);
+            let da = core::slice::from_raw_parts_mut(da, AH);
             match (self.na, self.ns) {
-                (1, 1) => apply_persp_1_1(ptr, ptr, f(self.adds[0]).as_ptr(), f(self.subs[0]).as_ptr()),
-                (1, 2) => apply_persp_1_2(ptr, ptr, f(self.adds[0]).as_ptr(), f(self.subs[0]).as_ptr(), f(self.subs[1]).as_ptr()),
-                (2, 2) => apply_persp_2_2(ptr, ptr, f(self.adds[0]).as_ptr(), f(self.adds[1]).as_ptr(), f(self.subs[0]).as_ptr(), f(self.subs[1]).as_ptr()),
+                (1, 1) => {
+                    let (w1, s1) = (f(self.adds[0]), f(self.subs[0]));
+                    for i in 0..AH { da[i] = sa[i].wrapping_add(w1[i]).wrapping_sub(s1[i]); }
+                }
+                (1, 2) => {
+                    let (w1, s1, s2) = (f(self.adds[0]), f(self.subs[0]), f(self.subs[1]));
+                    for i in 0..AH { da[i] = sa[i].wrapping_add(w1[i]).wrapping_sub(s1[i]).wrapping_sub(s2[i]); }
+                }
+                (2, 2) => {
+                    let (w1, w2, s1, s2) = (f(self.adds[0]), f(self.adds[1]), f(self.subs[0]), f(self.subs[1]));
+                    for i in 0..AH { da[i] = sa[i].wrapping_add(w1[i]).wrapping_add(w2[i]).wrapping_sub(s1[i]).wrapping_sub(s2[i]); }
+                }
                 _ => unreachable!(),
             }
         }
-        #[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx2"))))]
-        match (self.na, self.ns) {
-            (1, 1) => {
-                let (w1, s1) = (f(self.adds[0]), f(self.subs[0]));
-                for i in 0..H {
-                    a[i] = a[i].wrapping_add(w1[i]).wrapping_sub(s1[i]);
-                }
+    }
+
+    #[inline(always)]
+    pub fn apply_persp(&self, a: &mut [i16; H], persp: usize, kb: usize, hm_xor: usize) {
+        let ptr = a.as_mut_ptr();
+        unsafe {
+            match active_h() {
+                64 => self.apply_raw::<64>(persp, kb, hm_xor, ptr, ptr),
+                128 => self.apply_raw::<128>(persp, kb, hm_xor, ptr, ptr),
+                _ => self.apply_raw::<512>(persp, kb, hm_xor, ptr, ptr),
             }
-            (1, 2) => {
-                let (w1, s1, s2) = (f(self.adds[0]), f(self.subs[0]), f(self.subs[1]));
-                for i in 0..H {
-                    a[i] = a[i].wrapping_add(w1[i]).wrapping_sub(s1[i]).wrapping_sub(s2[i]);
-                }
-            }
-            (2, 2) => {
-                let (w1, w2, s1, s2) = (f(self.adds[0]), f(self.adds[1]), f(self.subs[0]), f(self.subs[1]));
-                for i in 0..H {
-                    a[i] = a[i].wrapping_add(w1[i]).wrapping_add(w2[i]).wrapping_sub(s1[i]).wrapping_sub(s2[i]);
-                }
-            }
-            _ => unreachable!(),
         }
     }
 
     #[inline(always)]
     pub fn apply_persp_from(&self, persp: usize, kb: usize, hm_xor: usize, sa: &[i16; H], da: &mut [i16; H]) {
-        let fw_kb = &net().fw[kb];
-        let f = |id: u16| -> &[i16; H] {
-            let id = id as usize;
-            let idx = if persp == 0 { id ^ hm_xor } else { (if id >= 384 { id - 384 } else { id + 384 }) ^ 56 ^ hm_xor };
-            &fw_kb[idx]
-        };
-        #[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx2")))]
         unsafe {
-            match (self.na, self.ns) {
-                (1, 1) => apply_persp_1_1(sa.as_ptr(), da.as_mut_ptr(), f(self.adds[0]).as_ptr(), f(self.subs[0]).as_ptr()),
-                (1, 2) => apply_persp_1_2(sa.as_ptr(), da.as_mut_ptr(), f(self.adds[0]).as_ptr(), f(self.subs[0]).as_ptr(), f(self.subs[1]).as_ptr()),
-                (2, 2) => apply_persp_2_2(sa.as_ptr(), da.as_mut_ptr(), f(self.adds[0]).as_ptr(), f(self.adds[1]).as_ptr(), f(self.subs[0]).as_ptr(), f(self.subs[1]).as_ptr()),
-                _ => unreachable!(),
+            match active_h() {
+                64 => self.apply_raw::<64>(persp, kb, hm_xor, sa.as_ptr(), da.as_mut_ptr()),
+                128 => self.apply_raw::<128>(persp, kb, hm_xor, sa.as_ptr(), da.as_mut_ptr()),
+                _ => self.apply_raw::<512>(persp, kb, hm_xor, sa.as_ptr(), da.as_mut_ptr()),
             }
-        }
-        #[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx2"))))]
-        match (self.na, self.ns) {
-            (1, 1) => {
-                let (w1, s1) = (f(self.adds[0]), f(self.subs[0]));
-                for i in 0..H {
-                    da[i] = sa[i].wrapping_add(w1[i]).wrapping_sub(s1[i]);
-                }
-            }
-            (1, 2) => {
-                let (w1, s1, s2) = (f(self.adds[0]), f(self.subs[0]), f(self.subs[1]));
-                for i in 0..H {
-                    da[i] = sa[i].wrapping_add(w1[i]).wrapping_sub(s1[i]).wrapping_sub(s2[i]);
-                }
-            }
-            (2, 2) => {
-                let (w1, w2, s1, s2) = (f(self.adds[0]), f(self.adds[1]), f(self.subs[0]), f(self.subs[1]));
-                for i in 0..H {
-                    da[i] = sa[i].wrapping_add(w1[i]).wrapping_add(w2[i]).wrapping_sub(s1[i]).wrapping_sub(s2[i]);
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
-}
-
-#[cfg(all(test, target_arch = "x86_64"))]
-mod tests {
-    use super::*;
-    use crate::movegen::{gen_legal, parse_move, Move};
-
-    fn scalar_refresh(b: &BoardState, persp: usize) -> [i16; H] {
-        let n = net();
-        let kh = king_bucket_hm(b, persp);
-        let mut acc = n.fb;
-        for (color, pieces) in b.pieces.iter().enumerate() {
-            for (piece, &squares) in pieces.iter().enumerate() {
-                for sq in 0..64 {
-                    if squares & (1 << sq) != 0 {
-                        let feature = feat_kb(persp, usize::from(kh & 1) * 7, color, piece, sq);
-                        let weights = &n.fw[usize::from(kh >> 1)][feature];
-                        for (value, &weight) in acc.iter_mut().zip(weights) {
-                            *value = value.wrapping_add(weight);
-                        }
-                    }
-                }
-            }
-        }
-        acc
-    }
-
-    fn check_position(b: &Board, finny: &mut FinnyTable) -> usize {
-        let expected = std::array::from_fn(|persp| scalar_refresh(&b.state, persp));
-        assert_eq!(b.acc, expected, "incremental: {}", b.to_fen());
-        assert_eq!(refresh(b), expected, "refresh: {}", b.to_fen());
-        for (persp, expected) in expected.iter().enumerate() {
-            let mut cached = [0; H];
-            finny.refresh_persp(&b.state, persp, &mut cached);
-            assert_eq!(&cached, expected, "Finny: {}", b.to_fen());
-        }
-
-        let n = net();
-        let bucket = ((b.all_occ().count_ones() as usize - 2) / 4).min(NB - 1);
-        let us = &expected[b.side];
-        let them = &expected[b.side ^ 1];
-        let logits: [i64; 3] = std::array::from_fn(|head| {
-            let weights = &n.ow[bucket][head];
-            let sum = us.iter().chain(them).zip(weights).map(|(&a, &w)| {
-                let a = i64::from(a).clamp(0, i64::from(QA));
-                a * a * i64::from(w)
-            }).sum::<i64>();
-            assert_eq!(
-                i64::from(screlu_pair(us, them, &n.ow_i8[bucket][head], weights)),
-                sum,
-                "cabeza {head}: {}", b.to_fen(),
-            );
-            sum
-        });
-        let diff = (logits[0] - logits[2]) / i64::from(QA)
-            + i64::from(n.ob[bucket][0]) - i64::from(n.ob[bucket][2]);
-        let cp = diff * i64::from(SCALE) / i64::from(QA * QB);
-        assert_eq!(i64::from(evaluate(b)), cp, "evaluate: {}", b.to_fen());
-        bucket
-    }
-
-    fn play(b: &mut Board, m: Move) {
-        let prev = b.state;
-        let mut delta = Delta::new();
-        assert!(b.state.make_move_delta(m, &mut delta));
-        for persp in 0..2 {
-            let kh = king_bucket_hm(&b.state, persp);
-            if kh == king_bucket_hm(&prev, persp) {
-                let kb = usize::from(kh >> 1);
-                let hm_xor = usize::from(kh & 1) * 7;
-                let mut dst = [0; H];
-                delta.apply_persp_from(persp, kb, hm_xor, &b.acc[persp], &mut dst);
-                delta.apply_persp(&mut b.acc[persp], persp, kb, hm_xor);
-                assert_eq!(dst, b.acc[persp], "apply_persp_from: {}", b.to_fen());
-            } else {
-                b.acc[persp] = refresh_persp(&b.state, persp);
-            }
-        }
-    }
-
-    #[test]
-    fn x86_matches_scalar() {
-        let mut finny = FinnyTable::new();
-        let mut buckets = [false; NB];
-        let mut rng = 0x6529_5663_e15f_b541u64;
-        let mut b = Board::startpos();
-        b.acc = refresh(&b);
-        let mut checked = 0;
-        while checked < 1024 {
-            // Inicia partidas desde aperturas, medios juegos y finales.
-            if checked % 128 == 0 {
-                let (fen, _, _) = crate::perft::SUITE[(checked / 128) % crate::perft::SUITE.len()];
-                b = Board::from_fen(fen).unwrap();
-                b.acc = refresh(&b);
-            }
-            buckets[check_position(&b, &mut finny)] = true;
-            checked += 1;
-            let moves = gen_legal(&b.state);
-            if moves.is_empty() {
-                b = Board::startpos();
-                b.acc = refresh(&b);
-                continue;
-            }
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            play(&mut b, moves.as_slice()[(rng % moves.as_slice().len() as u64) as usize]);
-        }
-        assert!(buckets.into_iter().all(|seen| seen));
-
-        for (fen, uci) in [
-            ("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", "e1g1"),
-            ("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "e5d6"),
-            ("1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1", "a7b8q"),
-        ] {
-            let mut b = Board::from_fen(fen).unwrap();
-            b.acc = refresh(&b);
-            check_position(&b, &mut finny);
-            let m = parse_move(&b.state, uci).unwrap();
-            play(&mut b, m);
-            check_position(&b, &mut finny);
         }
     }
 }

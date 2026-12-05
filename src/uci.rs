@@ -232,6 +232,16 @@ impl Engine {
                 self.board.acc = crate::nnue::refresh(&self.board);
                 team.new_game();
             }
+            "evalfile" => {
+                match crate::nnue::load_file(&value) {
+                    Ok(h) => {
+                        self.board.acc = crate::nnue::refresh(&self.board);
+                        team.new_game();
+                        println!("info string EvalFile cargado (H={h})");
+                    }
+                    Err(err) => println!("info string Error EvalFile: {err}"),
+                }
+            }
             "drawbias" => {
                 if let Ok(v) = value.trim().parse::<i32>() {
                     team.main().draw_bias = v.clamp(-300, 300);
@@ -303,6 +313,7 @@ pub fn run() {
         board: Board::startpos(),
         history: Vec::new(),
         team: Some({
+            // DrawBias 0 por defecto: medido 49.0% vs 42.7% (240 partidas por brazo contra Mittens)
             let mut team = SearchTeam::new(64);
             team.main().draw_bias = 0;
             team
@@ -363,6 +374,7 @@ pub fn run() {
                 println!("option name Ponder type check default false");
                 println!("option name UCI_ShowWDL type check default false");
                 println!("option name NNUE type check default {}", crate::nnue::enabled());
+                println!("option name EvalFile type string default builtin");
                 println!("option name DrawBias type spin default 0 min -300 max 300");
                 println!("option name QsEvasiones type spin default 4 min 0 max 256");
                 println!("option name ApuroBias type spin default 0 min 0 max 300");
